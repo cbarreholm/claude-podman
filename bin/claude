@@ -136,8 +136,15 @@ abort() {
 # Claude's tool calls are reaped. Without it claude is PID 1, nothing reaps,
 # and zombies pile up until the container hits its pids limit and every
 # fork fails with "resource temporarily unavailable".
+#
+# --log-driver=none: the default (journald on systemd hosts) records the
+# whole TTY stream — prompts, tool output, anything pasted — into the
+# journal and from there /var/log/syslog. The session is delivered via
+# `podman container attach`, which doesn't depend on the log, so nothing
+# is lost; `podman logs` simply won't work for these containers.
 if ! podman run \
 	--init \
+	--log-driver=none \
 	--pids-limit "$PIDS_LIMIT" \
 	-v "${HOME}/.claude:/home/claude/.claude" \
 	-v "${HOME}/.claude.json:/home/claude/.claude.json" \
