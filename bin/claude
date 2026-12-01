@@ -118,7 +118,7 @@ fi
 NETWORK_ARG=""
 if [ -n "$NETWORK" ]; then
 	if ! podman network exists "$NETWORK"; then
-		podman network create "$NETWORK"
+		podman network create --disable-dns "$NETWORK"
 	fi
 	NETWORK_ARG="--network $NETWORK"
 fi
