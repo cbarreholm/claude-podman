@@ -25,7 +25,7 @@ Read `memory/learnings.md` before starting any task.
 |------|-------------|------|--------------|
 | [x] 01 | `--image` option and `--dry-run` test harness | [task-01-image-and-dry-run.md](../specs/task-01-image-and-dry-run.md) | REQ-01, REQ-08 |
 | [x] 02 | `--git-identity` | [task-02-git-identity.md](../specs/task-02-git-identity.md) | REQ-02 |
-| [ ] 03 | Embedded APK groups and `--apk-groups` | [task-03-apk-groups.md](../specs/task-03-apk-groups.md) | REQ-03 |
+| [x] 03 | Embedded APK groups and `--apk-groups` | [task-03-apk-groups.md](../specs/task-03-apk-groups.md) | REQ-03 |
 | [ ] 04 | Local image cache and `--build-script` | [task-04-local-image-cache.md](../specs/task-04-local-image-cache.md) | REQ-04 |
 | [ ] 05 | `--profile` stored outside the sandbox | [task-05-profiles.md](../specs/task-05-profiles.md) | REQ-05 |
 | [ ] 06 | CI-built flavor images | [task-06-flavor-images.md](../specs/task-06-flavor-images.md) | REQ-06 |

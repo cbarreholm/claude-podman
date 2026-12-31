@@ -16,6 +16,14 @@ echo "podman $*" >>"$PODMAN_CALLED"
 exit 1
 STUB
 chmod +x "$STUB_DIR/podman"
+# Provide a uuidgen stub if the host doesn't have one (e.g. Alpine)
+if ! command -v uuidgen >/dev/null 2>&1; then
+	cat >"$STUB_DIR/uuidgen" <<'STUB'
+#!/bin/bash
+printf '%08x-%04x-%04x-%04x-%012x\n' $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM
+STUB
+	chmod +x "$STUB_DIR/uuidgen"
+fi
 export PATH="$STUB_DIR:$PATH"
 
 run_test() {
@@ -203,6 +211,66 @@ run_test "--git-identity-suffix replaces the suffix" \
 	test_git_identity_written "Jane Doe" "Jane Doe [bot]" --git-identity-suffix " [bot]"
 run_test "Empty --git-identity-suffix adds nothing" \
 	test_git_identity_written "Jane Doe" "Jane Doe" --git-identity-suffix ""
+
+# 11. APK groups
+test_list_apk_groups() {
+	local output
+	output=$("$WRAPPER" --list-apk-groups) || return 1
+	echo "$output" | grep -q '^go: go$' &&
+		echo "$output" | grep -q '^shell-lint: shellcheck$' &&
+		echo "$output" | grep -q '^dns: bind-tools$' &&
+		echo "$output" | grep -q '^github: github-cli$' &&
+		# Order is stable
+		[ "$(echo "$output" | head -1 | cut -d: -f1)" = "shell-tools" ]
+}
+run_test "--list-apk-groups prints all groups in order" \
+	test_list_apk_groups
+
+test_apk_groups() {
+	local output
+	output=$(dry_run --apk-groups go,bats --apk-packages jq --dry-run) || return 1
+	local apk_line
+	apk_line=$(echo "$output" | sed -n 2p)
+	# All packages present, deduplicated and sorted
+	echo "$apk_line" | grep -q 'apk add' &&
+		echo "$apk_line" | grep -q ' go ' &&
+		echo "$apk_line" | grep -q ' bats ' &&
+		echo "$apk_line" | grep -q ' bats-assert ' &&
+		echo "$apk_line" | grep -q ' jq'
+}
+run_test "--apk-groups expands and merges with --apk-packages" \
+	test_apk_groups
+
+test_apk_groups_dedup() {
+	local output apk_line
+	output=$(dry_run --apk-groups go --apk-packages go --dry-run) || return 1
+	apk_line=$(echo "$output" | sed -n 2p)
+	# "go" appears exactly once
+	[ "$(echo "$apk_line" | grep -o ' go ' | wc -l)" -eq 1 ]
+}
+run_test "--apk-groups deduplicates with --apk-packages" \
+	test_apk_groups_dedup
+
+test_apk_groups_unknown() {
+	local output
+	! output=$("$WRAPPER" --apk-groups nope --dry-run 2>&1) &&
+		echo "$output" | grep -q "Unknown APK group 'nope'" &&
+		echo "$output" | grep -q 'go' &&
+		! echo "$output" | grep -q '^podman run'
+}
+run_test "Unknown APK group aborts with list" \
+	test_apk_groups_unknown
+
+test_apk_packages_repeatable() {
+	local output apk_line
+	output=$(dry_run --apk-packages a --apk-packages b,c --dry-run) || return 1
+	apk_line=$(echo "$output" | sed -n 2p)
+	echo "$apk_line" | grep -q ' a ' &&
+		echo "$apk_line" | grep -q ' b ' &&
+		echo "$apk_line" | grep -q ' c'
+}
+run_test "--apk-packages is repeatable" \
+	test_apk_packages_repeatable
 
 # Summary
 echo ""

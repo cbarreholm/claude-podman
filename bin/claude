@@ -8,6 +8,7 @@ NAME="claudecode-$(uuidgen -r | cut -d- -f1)"
 INIT_SCRIPTS=()
 INIT_ENV=""
 APK_PACKAGES=""
+APK_GROUPS=""
 PODMAN_ARGS=""
 NETWORK=""
 DNS=""
@@ -17,6 +18,26 @@ PIDS_LIMIT=8192
 GIT_IDENTITY=""
 GIT_IDENTITY_SUFFIX=" (Claude)"
 DRY_RUN=""
+
+# APKs grouped by purpose. Order matters for --list-apk-groups.
+APK_GROUP_NAMES=(shell-tools build python xml bats prose doc-reading pdf-export go ci-lint shell-lint tofu postgres dns github)
+declare -A APK_GROUP=(
+	[shell-tools]="jq yq grep findutils coreutils sed gawk diffutils"
+	[build]="make git"
+	[python]="python3 py3-yaml py3-jsonschema"
+	[xml]="libxml2-utils"
+	[bats]="bats bats-assert bats-file bats-support"
+	[prose]="vale"
+	[doc-reading]="poppler-utils imagemagick"
+	[pdf-export]="pandoc texlive-xetex texmf-dist-latexextra texmf-dist-fontsrecommended texmf-dist-latexrecommended"
+	[go]="go"
+	[ci-lint]="actionlint yamllint"
+	[shell-lint]="shellcheck"
+	[tofu]="opentofu"
+	[postgres]="postgresql-client"
+	[dns]="bind-tools"
+	[github]="github-cli"
+)
 
 # Run podman, or with --dry-run print the command it would have run.
 pm() {
@@ -46,7 +67,11 @@ while [[ $# -gt 0 ]]; do
 			  --init-env LIST      Forward these host env vars (comma or space
 			                       separated names, values read from your shell)
 			                       to the init scripts only, e.g. for secrets
-			  --apk-packages LIST  Install additional Alpine packages (comma or space separated)
+			  --apk-packages LIST  Install additional Alpine packages (comma or space separated);
+			                       repeatable, each use adds to the list
+			  --apk-groups LIST    Install packages by purpose group (comma or space separated);
+			                       repeatable; see --list-apk-groups for available groups
+			  --list-apk-groups    Print the available APK groups and their packages, then exit
 			  --git-identity       Commit in the container as your global git user, with
 			                       " (Claude)" added to the name
 			  --git-identity-suffix TEXT
@@ -96,8 +121,18 @@ while [[ $# -gt 0 ]]; do
 		shift 2
 		;;
 	--apk-packages)
-		APK_PACKAGES="$2"
+		APK_PACKAGES="$APK_PACKAGES $2"
 		shift 2
+		;;
+	--apk-groups)
+		APK_GROUPS="$APK_GROUPS $2"
+		shift 2
+		;;
+	--list-apk-groups)
+		for _g in "${APK_GROUP_NAMES[@]}"; do
+			printf '%s: %s\n' "$_g" "${APK_GROUP[$_g]}"
+		done
+		exit 0
 		;;
 	--git-identity)
 		GIT_IDENTITY=1
@@ -141,6 +176,20 @@ while [[ $# -gt 0 ]]; do
 		;;
 	esac
 done
+
+# Expand APK groups into APK_PACKAGES
+if [ -n "$APK_GROUPS" ]; then
+	for _g in $(echo "$APK_GROUPS" | tr -s ', ' ' '); do
+		if [ -z "${APK_GROUP[$_g]+set}" ]; then
+			echo "Unknown APK group '$_g'. Available groups:" >&2
+			for _k in "${APK_GROUP_NAMES[@]}"; do
+				printf '  %-14s %s\n' "$_k" "${APK_GROUP[$_k]}" >&2
+			done
+			exit 1
+		fi
+		APK_PACKAGES="$APK_PACKAGES ${APK_GROUP[$_g]}"
+	done
+fi
 
 # Read the identity up front, so a missing one fails before anything starts
 if [ -n "$GIT_IDENTITY" ]; then
@@ -222,7 +271,9 @@ if ! pm run \
 fi
 
 if [ -n "$APK_PACKAGES" ]; then
-	APK_PACKAGES=$(echo $APK_PACKAGES | tr -s ', ' ' ')
+	# Flatten, deduplicate, sort
+	APK_PACKAGES=$(echo $APK_PACKAGES | tr -s ', ' '\n' | sort -u | tr '\n' ' ')
+	APK_PACKAGES="${APK_PACKAGES% }"
 	pm exec --user root:root "$NAME" /bin/bash -c "apk update; apk add $APK_PACKAGES" ||
 		abort "--apk-packages failed; not starting the session"
 fi

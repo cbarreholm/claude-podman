@@ -46,8 +46,18 @@ Need to add packages to the container, or run an init script? no problem
 ```
 
 `--init-script` can be repeated: the scripts run in the order given, and the
-session doesn't start if any of them fails.
+session doesn't start if any of them fails. Both `--apk-packages` and
+`--apk-groups` can be repeated too; each use adds to the list.
 
+Instead of listing individual packages, you can install a whole toolchain by
+purpose with `--apk-groups`:
+
+```sh
+claude-podman --apk-groups go,shell-lint
+```
+
+Run `claude-podman --list-apk-groups` to see all available groups and their
+packages.
 
 For example, let's say you're using kubernetes and you do want claude to be able to troubleshoot it.
 
