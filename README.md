@@ -120,24 +120,32 @@ in `~/.config/containers/containers.conf` instead:
 dns_servers = ["1.1.1.1", "1.0.0.1"]
 ```
 
-`--dns` composes with `--network`: on a dns-enabled podman network the
-container's `resolv.conf` points only at aardvark-dns, and these servers become
-its upstream, so resolving other containers by name keeps working.
+`--dns` composes with `--network`. On a network the wrapper created, the container
+queries these servers directly. On a dns-enabled network you created yourself, its
+`resolv.conf` points only at aardvark-dns, and these servers become its upstream,
+so resolving other containers by name keeps working.
 
 Sharing a network with another container
 ----
 
 By default the container uses podman's rootless network and can't reach other
-containers by name. Use `--network NAME` to join a dedicated, user-defined
-podman network (it's created automatically if it doesn't exist). Any other
-container on the same network is then reachable from inside by its container
-name, thanks to podman's built-in DNS.
+containers. Use `--network NAME` to join a dedicated, user-defined podman network.
+
+If the network doesn't exist, the wrapper creates it with podman's built-in DNS
+disabled, because that DNS gets in the way on on-prem networks that block DNS.
+Containers on such a network reach each other by IP address, not by name.
+
+To reach containers by name, create the network yourself first. Podman enables DNS
+by default, and the wrapper joins an existing network as it is:
 
 ```sh
+# Create a network with podman's DNS
+podman network create claude-net
+
 # Start the service Claude should reach, on a shared network
 podman run -d --name myservice --network claude-net some/image
 
-# Run Claude on the same network (creates claude-net if needed)
+# Run Claude on the same network
 claude-podman --network claude-net
 ```
 

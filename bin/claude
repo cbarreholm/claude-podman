@@ -45,8 +45,10 @@ while [[ $# -gt 0 ]]; do
 			                       separated names, values read from your shell)
 			                       to the init scripts only, e.g. for secrets
 			  --apk-packages LIST  Install additional Alpine packages (comma or space separated)
-			  --network NAME       Join a dedicated podman network (created if missing) so
-			                       Claude can reach other containers on it by name via DNS
+			  --network NAME       Join a dedicated podman network (created if missing,
+			                       without podman's DNS) so Claude can reach other
+			                       containers on it by IP. To reach them by name, create
+			                       the network yourself first; see the README
 			  --dns LIST           Use these DNS servers (comma or space separated, max 3)
 			                       instead of the host's, so resolution survives a wifi
 			                       switch, e.g. --dns 1.1.1.1,1.0.0.1. Alpine queries them
@@ -136,7 +138,9 @@ if [ -n "$DNS" ]; then
 	done
 fi
 
-# Join a dedicated network, creating it if it doesn't exist yet
+# Join a dedicated network, creating it if it doesn't exist yet. Podman's own
+# DNS is off on networks created here: it breaks lookups on on-prem networks
+# that block DNS. The container uses the --dns or host resolvers directly.
 NETWORK_ARG=""
 if [ -n "$NETWORK" ]; then
 	if [ -n "$DRY_RUN" ]; then
