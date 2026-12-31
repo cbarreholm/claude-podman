@@ -57,6 +57,16 @@ claude-podman \
 	--podman-arg "-v $HOME/.kube/config:/home/claude/.kube/config"
 ```
 
+To run another image, such as one you built on top of this one, name it with
+`--image`:
+
+```sh
+claude-podman --image localhost/my-claude:latest
+```
+
+To see what the wrapper would do, add `--dry-run`: it prints the podman commands
+instead of running them.
+
 Surviving a wifi switch
 ----
 
