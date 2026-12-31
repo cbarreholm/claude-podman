@@ -29,6 +29,10 @@ a task settles a question or uncovers a constraint.
 - `bin/claude` uses tab indentation and `case`-based argument parsing; new
   options follow that style and are listed in `--help` and the README.
 
+- **Networks the wrapper creates use `--disable-dns` on purpose** (user,
+  2026-12-31): needed on an on-prem network that blocks DNS. Do not remove it.
+  Name lookup between containers needs a network the user created beforehand.
+
 ## Decisions
 
 - Task 01 adds `--dry-run`, which prints the podman commands instead of
