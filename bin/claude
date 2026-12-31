@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # GH Repo - Replace to run a fork
-REPO_NAME=evancarroll/claude-podman
+REPO_NAME=cbarreholm/claude-podman
 # Default image
 IMAGE="ghcr.io/$REPO_NAME/claude-code:latest"
 NAME="claudecode-$(uuidgen -r | cut -d- -f1)"
@@ -14,6 +14,8 @@ DNS=""
 # Podman's default (2048) is easy to exhaust with parallel builds or test
 # runners; keep a ceiling so a runaway fork loop still can't take the host down.
 PIDS_LIMIT=8192
+GIT_IDENTITY=""
+GIT_IDENTITY_SUFFIX=" (Claude)"
 DRY_RUN=""
 
 # Run podman, or with --dry-run print the command it would have run.
@@ -45,6 +47,11 @@ while [[ $# -gt 0 ]]; do
 			                       separated names, values read from your shell)
 			                       to the init scripts only, e.g. for secrets
 			  --apk-packages LIST  Install additional Alpine packages (comma or space separated)
+			  --git-identity       Commit in the container as your global git user, with
+			                       " (Claude)" added to the name
+			  --git-identity-suffix TEXT
+			                       With --git-identity, add TEXT to the name instead;
+			                       "" adds nothing
 			  --network NAME       Join a dedicated podman network (created if missing,
 			                       without podman's DNS) so Claude can reach other
 			                       containers on it by IP. To reach them by name, create
@@ -92,6 +99,14 @@ while [[ $# -gt 0 ]]; do
 		APK_PACKAGES="$2"
 		shift 2
 		;;
+	--git-identity)
+		GIT_IDENTITY=1
+		shift
+		;;
+	--git-identity-suffix)
+		GIT_IDENTITY_SUFFIX="$2"
+		shift 2
+		;;
 	--network)
 		NETWORK="$2"
 		shift 2
@@ -126,6 +141,19 @@ while [[ $# -gt 0 ]]; do
 		;;
 	esac
 done
+
+# Read the identity up front, so a missing one fails before anything starts
+if [ -n "$GIT_IDENTITY" ]; then
+	for KEY in user.name user.email; do
+		if [ -z "$(git config --global "$KEY")" ]; then
+			echo "--git-identity: $KEY is not set in your global git config" >&2
+			exit 1
+		fi
+	done
+	GIT_IDENTITY_NAME="$(git config --global user.name)$GIT_IDENTITY_SUFFIX"
+	GIT_IDENTITY_EMAIL="$(git config --global user.email)"
+	export GIT_IDENTITY_NAME GIT_IDENTITY_EMAIL
+fi
 
 # Podman snapshots the host's resolvers into the container at startup and never
 # refreshes them, so switching wifi leaves the session resolving against DNS
@@ -197,6 +225,19 @@ if [ -n "$APK_PACKAGES" ]; then
 	APK_PACKAGES=$(echo $APK_PACKAGES | tr -s ', ' ' ')
 	pm exec --user root:root "$NAME" /bin/bash -c "apk update; apk add $APK_PACKAGES" ||
 		abort "--apk-packages failed; not starting the session"
+fi
+if [ -n "$GIT_IDENTITY" ]; then
+	# Written by hand because the image has no git unless it was added.
+	# Appended, so an image that ships its own .gitconfig keeps it.
+	pm exec --user claude -e GIT_IDENTITY_NAME -e GIT_IDENTITY_EMAIL "$NAME" bash -c '
+		quote() {
+			local value=${1//\\/\\\\}
+			printf "\"%s\"" "${value//\"/\\\"}"
+		}
+		printf "\n[user]\n\tname = %s\n\temail = %s\n" \
+			"$(quote "$GIT_IDENTITY_NAME")" "$(quote "$GIT_IDENTITY_EMAIL")" >>"$1"
+	' bash /home/claude/.gitconfig ||
+		abort "--git-identity failed; not starting the session"
 fi
 if [ ${#INIT_SCRIPTS[@]} -gt 0 ]; then
 	# Forward named host env vars to the init scripts. The bare "-e VAR"

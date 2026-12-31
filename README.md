@@ -57,6 +57,17 @@ claude-podman \
 	--podman-arg "-v $HOME/.kube/config:/home/claude/.kube/config"
 ```
 
+To let Claude commit under your name, add `--git-identity`. It takes `user.name`
+and `user.email` from your global git config and marks the name, e.g.
+`Jane Doe (Claude)`. The image has no `git`, so add that too:
+
+```sh
+claude-podman --apk-packages git --git-identity
+```
+
+`--git-identity-suffix TEXT` replaces the ` (Claude)` part; `""` leaves your name as
+it is. Nothing else in your git config is copied.
+
 To run another image, such as one you built on top of this one, name it with
 `--image`:
 

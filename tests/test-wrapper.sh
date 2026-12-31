@@ -136,6 +136,74 @@ test_real_run() {
 run_test "Without --dry-run podman is called" \
 	test_real_run
 
+# 10. Git identity
+# Run a command with a host git config holding the given name and email
+with_git_user() {
+	local home="$STUB_DIR/home"
+	rm -rf "$home"
+	mkdir "$home"
+	[ -z "$1" ] || HOME="$home" git config --file "$home/.gitconfig" user.name "$1"
+	[ -z "$2" ] || HOME="$home" git config --file "$home/.gitconfig" user.email "$2"
+	shift 2
+	env -u GIT_CONFIG_GLOBAL -u XDG_CONFIG_HOME HOME="$home" "$@"
+}
+
+test_git_identity_order() {
+	local output
+	rm -f "$PODMAN_CALLED"
+	output=$(with_git_user "Jane Doe" jane@example.com "$WRAPPER" --git-identity \
+		--init-script x.sh --apk-packages git --dry-run) || return 1
+	[ ! -e "$PODMAN_CALLED" ] &&
+		echo "$output" | sed -n 2p | grep -q 'apk' &&
+		echo "$output" | sed -n 3p | grep -q '^podman exec --user claude -e GIT_IDENTITY_NAME -e GIT_IDENTITY_EMAIL ' &&
+		echo "$output" | sed -n 4p | grep -q '^podman cp x.sh ' &&
+		! echo "$output" | grep -qE 'Jane|jane@'
+}
+run_test "--git-identity runs after packages and before init scripts" \
+	test_git_identity_order
+
+test_git_identity_missing() {
+	local output
+	! output=$(with_git_user "$1" "$2" "$WRAPPER" --git-identity --dry-run 2>&1) &&
+		echo "$output" | grep -q "$3" &&
+		! echo "$output" | grep -q '^podman'
+}
+run_test "--git-identity fails without user.name" \
+	test_git_identity_missing "" jane@example.com user.name
+run_test "--git-identity fails without user.email" \
+	test_git_identity_missing "Jane Doe" "" user.email
+
+# Act as the container: a podman that runs the identity script, writing to
+# $GITCONFIG instead of the container's file, and accepts everything else.
+test_git_identity_written() {
+	local name="$1" expected="$2" dir="$STUB_DIR/exec"
+	shift 2
+	mkdir -p "$dir"
+	export GITCONFIG="$dir/gitconfig"
+	printf '[core]\n\tpager = cat' >"$GITCONFIG"
+	cat >"$dir/podman" <<'STUB'
+#!/bin/bash
+[ "$1 $2 $3" = "exec --user claude" ] || exit 0
+while [ "$1" != bash ]; do shift; done
+[ "${*: -1}" = /home/claude/.gitconfig ] || exit 1
+exec "${@:1:$#-1}" "$GITCONFIG"
+STUB
+	chmod +x "$dir/podman"
+	with_git_user "$name" jane@example.com env PATH="$dir:$PATH" \
+		"$WRAPPER" --git-identity "$@" || return 1
+	[ "$(git config --file "$GITCONFIG" user.name)" = "$expected" ] &&
+		[ "$(git config --file "$GITCONFIG" user.email)" = jane@example.com ] &&
+		[ "$(git config --file "$GITCONFIG" core.pager)" = cat ]
+}
+run_test "--git-identity marks the name" \
+	test_git_identity_written "Jane Doe" "Jane Doe (Claude)"
+run_test "--git-identity keeps special characters" \
+	test_git_identity_written "Zoë \"Z\" O'Neil \\ #1; & \$HOME" "Zoë \"Z\" O'Neil \\ #1; & \$HOME (Claude)"
+run_test "--git-identity-suffix replaces the suffix" \
+	test_git_identity_written "Jane Doe" "Jane Doe [bot]" --git-identity-suffix " [bot]"
+run_test "Empty --git-identity-suffix adds nothing" \
+	test_git_identity_written "Jane Doe" "Jane Doe" --git-identity-suffix ""
+
 # Summary
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

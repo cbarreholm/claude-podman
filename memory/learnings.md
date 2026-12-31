@@ -35,6 +35,9 @@ a task settles a question or uncovers a constraint.
 
 ## Decisions
 
+- `REPO_NAME` in `bin/claude` points at this fork (`cbarreholm`), whose image has
+  `bash`; upstream's image failed without it. Leave that line out of upstream PRs.
+
 - Task 01 adds `--dry-run`, which prints the podman commands instead of
   running them. Later tasks test the wrapper through it
   (`tests/test-wrapper.sh`) so the tests run without podman.
