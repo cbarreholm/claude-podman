@@ -1,19 +1,168 @@
 #!/bin/bash
 
 # GH Repo - Replace to run a fork
-REPO_NAME=evancarroll/claude-podman
+REPO_NAME=cbarreholm/claude-podman
 # Default image
 IMAGE="ghcr.io/$REPO_NAME/claude-code:latest"
 NAME="claudecode-$(uuidgen -r | cut -d- -f1)"
 INIT_SCRIPTS=()
 INIT_ENV=""
 APK_PACKAGES=""
+APK_GROUPS=""
 PODMAN_ARGS=""
 NETWORK=""
 DNS=""
 # Podman's default (2048) is easy to exhaust with parallel builds or test
 # runners; keep a ceiling so a runaway fork loop still can't take the host down.
 PIDS_LIMIT=8192
+GIT_IDENTITY=""
+GIT_IDENTITY_SUFFIX=" (Claude)"
+DRY_RUN=""
+CHDIR=""
+
+# APKs grouped by purpose. Order matters for --list-apk-groups.
+APK_GROUP_NAMES=(shell-tools build python xml bats prose doc-reading pdf-export go ci-lint shell-lint tofu postgres dns github)
+declare -A APK_GROUP=(
+	[shell-tools]="jq yq grep findutils coreutils sed gawk diffutils"
+	[build]="make git"
+	[python]="python3 py3-yaml py3-jsonschema"
+	[xml]="libxml2-utils"
+	[bats]="bats bats-assert bats-file bats-support"
+	[prose]="vale"
+	[doc-reading]="poppler-utils imagemagick"
+	[pdf-export]="pandoc texlive-xetex texmf-dist-latexextra texmf-dist-fontsrecommended texmf-dist-latexrecommended"
+	[go]="go"
+	[ci-lint]="actionlint yamllint"
+	[shell-lint]="shellcheck"
+	[tofu]="opentofu"
+	[postgres]="postgresql-client"
+	[dns]="bind-tools"
+	[github]="github-cli"
+)
+
+# --- Profile pre-pass ---
+# Extract --profile and --chdir from the command line before the main loop,
+# so profile options are prepended and the main loop sees one merged stream.
+PROFILE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-podman/profiles"
+
+_pre_args=()
+_profile_name=""
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	--profile)
+		_profile_name="$2"
+		shift 2
+		;;
+	--chdir)
+		CHDIR="$2"
+		shift 2
+		;;
+	--list-profiles)
+		if [ -d "$PROFILE_DIR" ]; then
+			for _f in "$PROFILE_DIR"/*; do
+				[ -f "$_f" ] && basename "$_f"
+			done
+		fi
+		exit 0
+		;;
+	*)
+		_pre_args+=("$1")
+		shift
+		;;
+	esac
+done
+set -- "${_pre_args[@]}"
+
+if [ -n "$_profile_name" ]; then
+	# Validate name: only safe characters, no path traversal
+	if ! [[ "$_profile_name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$_profile_name" == .* ]]; then
+		echo "--profile: invalid name '$_profile_name' (use letters, digits, dots, hyphens, underscores; must not start with .)" >&2
+		exit 1
+	fi
+
+	_profile_file="$PROFILE_DIR/$_profile_name"
+	if [ ! -f "$_profile_file" ]; then
+		echo "--profile: '$_profile_name' not found at $_profile_file" >&2
+		exit 1
+	fi
+
+	# Security: refuse if the profile is writable by group/others or not
+	# owned by the current user
+	_profile_real="$(realpath "$_profile_file")"
+	_profile_owner="$(stat -c %u "$_profile_real" 2>/dev/null || stat -f %u "$_profile_real" 2>/dev/null)"
+	if [ "$_profile_owner" != "$(id -u)" ]; then
+		echo "--profile: '$_profile_name' is not owned by you" >&2
+		exit 1
+	fi
+	_profile_perms="$(stat -c %a "$_profile_real" 2>/dev/null || stat -f %Lp "$_profile_real" 2>/dev/null)"
+	if [[ "$_profile_perms" =~ [2367][2367]$ ]] || [[ "${_profile_perms: -1}" =~ [2367] ]]; then
+		echo "--profile: '$_profile_name' is group- or world-writable" >&2
+		exit 1
+	fi
+
+	# Determine directories the container can write, to refuse profiles that
+	# live inside them
+	_work_dir="${CHDIR:-$PWD}"
+	_work_real="$(realpath "$_work_dir" 2>/dev/null || echo "$_work_dir")"
+	_claude_dir="$(realpath "$HOME/.claude" 2>/dev/null || echo "$HOME/.claude")"
+	_claude_json="$(realpath "$HOME/.claude.json" 2>/dev/null || echo "$HOME/.claude.json")"
+	for _danger in "$_work_real" "$_claude_dir" "$_claude_json"; do
+		case "$_profile_real" in
+		"$_danger"|"$_danger"/*)
+			echo "--profile: '$_profile_name' is inside a container-writable path ($_danger)" >&2
+			exit 1
+			;;
+		esac
+	done
+
+	# Parse profile into args: one option per line, value is rest of line
+	_profile_args=()
+	while IFS= read -r _line || [ -n "$_line" ]; do
+		# Skip blanks and comments
+		[[ -z "$_line" || "$_line" == \#* ]] && continue
+		# Split on first space: option and optional value
+		_opt="${_line%% *}"
+		if [[ "$_line" == *" "* ]]; then
+			_val="${_line#* }"
+			# Expand leading ~/
+			[[ "$_val" == "~/"* ]] && _val="$HOME/${_val#\~/}"
+			# Resolve relative paths for script options against profile dir
+			case "$_opt" in
+			--init-script|--build-script)
+				if [[ "$_val" != /* ]]; then
+					_val="$(dirname "$_profile_real")/$_val"
+				fi
+				# Security: refuse scripts inside writable paths
+				_val_real="$(realpath "$_val" 2>/dev/null || echo "$_val")"
+				for _danger in "$_work_real" "$_claude_dir" "$_claude_json"; do
+					case "$_val_real" in
+					"$_danger"|"$_danger"/*)
+						echo "--profile: script '$_val' resolves inside a container-writable path ($_danger)" >&2
+						exit 1
+						;;
+					esac
+				done
+				;;
+			esac
+			_profile_args+=("$_opt" "$_val")
+		else
+			_profile_args+=("$_opt")
+		fi
+	done <"$_profile_file"
+
+	# Profile options first, then command-line options override
+	set -- "${_profile_args[@]}" "$@"
+fi
+
+# Run podman, or with --dry-run print the command it would have run.
+pm() {
+	if [ -n "$DRY_RUN" ]; then
+		printf '%q ' podman "$@"
+		echo
+	else
+		podman "$@"
+	fi
+}
 
 # Process arguments
 while [[ $# -gt 0 ]]; do
@@ -26,14 +175,27 @@ while [[ $# -gt 0 ]]; do
 
 			Options:
 			  --local              Use local image 'claude-code:latest' instead of remote
+			  --image NAME         Use this image instead of the default; of --image and
+			                       --local, the last one given wins
 			  --init-script FILE   Execute initialization script as root; repeat to
 			                       run several, in the order given
 			  --init-env LIST      Forward these host env vars (comma or space
 			                       separated names, values read from your shell)
 			                       to the init scripts only, e.g. for secrets
-			  --apk-packages LIST  Install additional Alpine packages (comma or space separated)
-			  --network NAME       Join a dedicated podman network (created if missing) so
-			                       Claude can reach other containers on it by name via DNS
+			  --apk-packages LIST  Install additional Alpine packages (comma or space separated);
+			                       repeatable, each use adds to the list
+			  --apk-groups LIST    Install packages by purpose group (comma or space separated);
+			                       repeatable; see --list-apk-groups for available groups
+			  --list-apk-groups    Print the available APK groups and their packages, then exit
+			  --git-identity       Commit in the container as your global git user, with
+			                       " (Claude)" added to the name
+			  --git-identity-suffix TEXT
+			                       With --git-identity, add TEXT to the name instead;
+			                       "" adds nothing
+			  --network NAME       Join a dedicated podman network (created if missing,
+			                       without podman's DNS) so Claude can reach other
+			                       containers on it by IP. To reach them by name, create
+			                       the network yourself first; see the README
 			  --dns LIST           Use these DNS servers (comma or space separated, max 3)
 			                       instead of the host's, so resolution survives a wifi
 			                       switch, e.g. --dns 1.1.1.1,1.0.0.1. Alpine queries them
@@ -42,6 +204,10 @@ while [[ $# -gt 0 ]]; do
 			  --pids-limit N       Max processes in the container (default 8192,
 			                       -1 for no limit)
 			  --podman-arg ARG     Pass additional argument to podman
+			  --profile NAME       Load options from a named profile
+			  --list-profiles      Print available profile names and exit
+			  --chdir DIR          Change to DIR before starting (becomes the mounted PWD)
+			  --dry-run            Print the podman commands instead of running them
 			  --version            Show the Claude Code version in the image
 			  --help               Display this help message
 		EOT
@@ -60,6 +226,10 @@ while [[ $# -gt 0 ]]; do
 		IMAGE="localhost/claude-code:latest"
 		shift
 		;;
+	--image)
+		IMAGE="$2"
+		shift 2
+		;;
 	--init-script)
 		INIT_SCRIPTS+=("$2")
 		shift 2
@@ -69,7 +239,25 @@ while [[ $# -gt 0 ]]; do
 		shift 2
 		;;
 	--apk-packages)
-		APK_PACKAGES="$2"
+		APK_PACKAGES="$APK_PACKAGES $2"
+		shift 2
+		;;
+	--apk-groups)
+		APK_GROUPS="$APK_GROUPS $2"
+		shift 2
+		;;
+	--list-apk-groups)
+		for _g in "${APK_GROUP_NAMES[@]}"; do
+			printf '%s: %s\n' "$_g" "${APK_GROUP[$_g]}"
+		done
+		exit 0
+		;;
+	--git-identity)
+		GIT_IDENTITY=1
+		shift
+		;;
+	--git-identity-suffix)
+		GIT_IDENTITY_SUFFIX="$2"
 		shift 2
 		;;
 	--network)
@@ -88,6 +276,14 @@ while [[ $# -gt 0 ]]; do
 		PODMAN_ARGS="$PODMAN_ARGS $2"
 		shift 2
 		;;
+	--chdir)
+		CHDIR="$2"
+		shift 2
+		;;
+	--dry-run)
+		DRY_RUN=1
+		shift
+		;;
 	--version)
 		podman run \
 			--rm \
@@ -103,6 +299,39 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
+# Expand APK groups into APK_PACKAGES
+if [ -n "$APK_GROUPS" ]; then
+	for _g in $(echo "$APK_GROUPS" | tr -s ', ' ' '); do
+		if [ -z "${APK_GROUP[$_g]+set}" ]; then
+			echo "Unknown APK group '$_g'. Available groups:" >&2
+			for _k in "${APK_GROUP_NAMES[@]}"; do
+				printf '  %-14s %s\n' "$_k" "${APK_GROUP[$_k]}" >&2
+			done
+			exit 1
+		fi
+		APK_PACKAGES="$APK_PACKAGES ${APK_GROUP[$_g]}"
+	done
+fi
+
+# Read the identity up front, so a missing one fails before anything starts
+if [ -n "$GIT_IDENTITY" ]; then
+	for KEY in user.name user.email; do
+		if [ -z "$(git config --global "$KEY")" ]; then
+			echo "--git-identity: $KEY is not set in your global git config" >&2
+			exit 1
+		fi
+	done
+	GIT_IDENTITY_NAME="$(git config --global user.name)$GIT_IDENTITY_SUFFIX"
+	GIT_IDENTITY_EMAIL="$(git config --global user.email)"
+	export GIT_IDENTITY_NAME GIT_IDENTITY_EMAIL
+fi
+
+# Change to the requested directory before anything that uses $PWD
+if [ -n "$CHDIR" ]; then
+	[[ "$CHDIR" == "~/"* ]] && CHDIR="$HOME/${CHDIR#\~/}"
+	cd "$CHDIR" || exit 1
+fi
+
 # Podman snapshots the host's resolvers into the container at startup and never
 # refreshes them, so switching wifi leaves the session resolving against DNS
 # servers that are no longer reachable. Naming the servers explicitly keeps
@@ -114,10 +343,14 @@ if [ -n "$DNS" ]; then
 	done
 fi
 
-# Join a dedicated network, creating it if it doesn't exist yet
+# Join a dedicated network, creating it if it doesn't exist yet. Podman's own
+# DNS is off on networks created here: it breaks lookups on on-prem networks
+# that block DNS. The container uses the --dns or host resolvers directly.
 NETWORK_ARG=""
 if [ -n "$NETWORK" ]; then
-	if ! podman network exists "$NETWORK"; then
+	if [ -n "$DRY_RUN" ]; then
+		echo "$(pm network create --disable-dns "$NETWORK") # if missing"
+	elif ! podman network exists "$NETWORK"; then
 		podman network create --disable-dns "$NETWORK"
 	fi
 	NETWORK_ARG="--network $NETWORK"
@@ -128,7 +361,8 @@ fi
 # and surface the error instead of attaching.
 abort() {
 	echo "$1" >&2
-	podman stop --time 0 "$NAME" >/dev/null 2>&1
+	[ -n "$DRY_RUN" ] ||
+		podman stop --time 0 "$NAME" >/dev/null 2>&1
 	exit 1
 }
 
@@ -142,7 +376,7 @@ abort() {
 # journal and from there /var/log/syslog. The session is delivered via
 # `podman container attach`, which doesn't depend on the log, so nothing
 # is lost; `podman logs` simply won't work for these containers.
-if ! podman run \
+if ! pm run \
 	--init \
 	--log-driver=none \
 	--pids-limit "$PIDS_LIMIT" \
@@ -165,9 +399,24 @@ if ! podman run \
 fi
 
 if [ -n "$APK_PACKAGES" ]; then
-	APK_PACKAGES=$(echo $APK_PACKAGES | tr -s ', ' ' ')
-	podman exec --user root:root "$NAME" /bin/bash -c "apk update; apk add $APK_PACKAGES" ||
+	# Flatten, deduplicate, sort
+	APK_PACKAGES=$(echo $APK_PACKAGES | tr -s ', ' '\n' | sort -u | tr '\n' ' ')
+	APK_PACKAGES="${APK_PACKAGES% }"
+	pm exec --user root:root "$NAME" /bin/bash -c "apk update; apk add $APK_PACKAGES" ||
 		abort "--apk-packages failed; not starting the session"
+fi
+if [ -n "$GIT_IDENTITY" ]; then
+	# Written by hand because the image has no git unless it was added.
+	# Appended, so an image that ships its own .gitconfig keeps it.
+	pm exec --user claude -e GIT_IDENTITY_NAME -e GIT_IDENTITY_EMAIL "$NAME" bash -c '
+		quote() {
+			local value=${1//\\/\\\\}
+			printf "\"%s\"" "${value//\"/\\\"}"
+		}
+		printf "\n[user]\n\tname = %s\n\temail = %s\n" \
+			"$(quote "$GIT_IDENTITY_NAME")" "$(quote "$GIT_IDENTITY_EMAIL")" >>"$1"
+	' bash /home/claude/.gitconfig ||
+		abort "--git-identity failed; not starting the session"
 fi
 if [ ${#INIT_SCRIPTS[@]} -gt 0 ]; then
 	# Forward named host env vars to the init scripts. The bare "-e VAR"
@@ -187,11 +436,11 @@ if [ ${#INIT_SCRIPTS[@]} -gt 0 ]; then
 	# scripts never build on a half-finished setup.
 	for I in "${!INIT_SCRIPTS[@]}"; do
 		SCRIPT="${INIT_SCRIPTS[$I]}"
-		podman cp "$SCRIPT" "$NAME:/root/init-$I.sh" ||
+		pm cp "$SCRIPT" "$NAME:/root/init-$I.sh" ||
 			abort "failed to copy init script $SCRIPT into the container"
-		podman exec --user root:root $INIT_ENV_ARGS "$NAME" bash "/root/init-$I.sh" ||
+		pm exec --user root:root $INIT_ENV_ARGS "$NAME" bash "/root/init-$I.sh" ||
 			abort "init script $SCRIPT failed; not starting the session"
 	done
 fi
 
-podman container attach "$NAME"
+pm container attach "$NAME"

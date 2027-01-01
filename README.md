@@ -46,8 +46,18 @@ Need to add packages to the container, or run an init script? no problem
 ```
 
 `--init-script` can be repeated: the scripts run in the order given, and the
-session doesn't start if any of them fails.
+session doesn't start if any of them fails. Both `--apk-packages` and
+`--apk-groups` can be repeated too; each use adds to the list.
 
+Instead of listing individual packages, you can install a whole toolchain by
+purpose with `--apk-groups`:
+
+```sh
+claude-podman --apk-groups go,shell-lint
+```
+
+Run `claude-podman --list-apk-groups` to see all available groups and their
+packages.
 
 For example, let's say you're using kubernetes and you do want claude to be able to troubleshoot it.
 
@@ -56,6 +66,68 @@ claude-podman \
 	--apk-packages kubectl \
 	--podman-arg "-v $HOME/.kube/config:/home/claude/.kube/config"
 ```
+
+To let Claude commit under your name, add `--git-identity`. It takes `user.name`
+and `user.email` from your global git config and marks the name, e.g.
+`Jane Doe (Claude)`. The image has no `git`, so add that too:
+
+```sh
+claude-podman --apk-packages git --git-identity
+```
+
+`--git-identity-suffix TEXT` replaces the ` (Claude)` part; `""` leaves your name as
+it is. Nothing else in your git config is copied.
+
+Profiles
+----
+
+A profile saves a set of options so you don't repeat them. Profiles live in
+`~/.config/claude-podman/profiles/` (or `$XDG_CONFIG_HOME/claude-podman/profiles/`).
+
+```sh
+claude-podman --profile myproject
+```
+
+A profile is a plain text file, one option per line:
+
+```
+# ~/.config/claude-podman/profiles/myproject
+--chdir ~/source/myproject
+--apk-groups go,shell-lint
+--git-identity
+--network myproject-net
+--dns 1.1.1.1
+--podman-arg -v ~/source/myproject/.workdir:/home/claude/workdir
+```
+
+Blank lines and `#` comments are ignored. A leading `~/` in a value expands to
+`$HOME/`. Relative paths for `--init-script` resolve against the profile's
+directory.
+
+Command-line options come after profile options, so they can add to or override
+them. For example, `--profile myproject --network other-net` uses `other-net`.
+
+`--chdir DIR` changes to DIR before anything else, so it becomes the mounted
+working directory.
+
+Run `claude-podman --list-profiles` to see the available profiles.
+
+**Why profiles don't live in the project directory:** the container can write
+to the working directory, so a config file there would let one session give the
+next one more access. Profiles must live outside every path the container can
+write (`$PWD`, `~/.claude`, `~/.claude.json`). The wrapper refuses to load a
+profile that resolves inside any of them, and also refuses profiles that are
+not owned by you or are group/world-writable.
+
+To run another image, such as one you built on top of this one, name it with
+`--image`:
+
+```sh
+claude-podman --image localhost/my-claude:latest
+```
+
+To see what the wrapper would do, add `--dry-run`: it prints the podman commands
+instead of running them.
 
 Surviving a wifi switch
 ----
@@ -110,24 +182,32 @@ in `~/.config/containers/containers.conf` instead:
 dns_servers = ["1.1.1.1", "1.0.0.1"]
 ```
 
-`--dns` composes with `--network`: on a dns-enabled podman network the
-container's `resolv.conf` points only at aardvark-dns, and these servers become
-its upstream, so resolving other containers by name keeps working.
+`--dns` composes with `--network`. On a network the wrapper created, the container
+queries these servers directly. On a dns-enabled network you created yourself, its
+`resolv.conf` points only at aardvark-dns, and these servers become its upstream,
+so resolving other containers by name keeps working.
 
 Sharing a network with another container
 ----
 
 By default the container uses podman's rootless network and can't reach other
-containers by name. Use `--network NAME` to join a dedicated, user-defined
-podman network (it's created automatically if it doesn't exist). Any other
-container on the same network is then reachable from inside by its container
-name, thanks to podman's built-in DNS.
+containers. Use `--network NAME` to join a dedicated, user-defined podman network.
+
+If the network doesn't exist, the wrapper creates it with podman's built-in DNS
+disabled, because that DNS gets in the way on on-prem networks that block DNS.
+Containers on such a network reach each other by IP address, not by name.
+
+To reach containers by name, create the network yourself first. Podman enables DNS
+by default, and the wrapper joins an existing network as it is:
 
 ```sh
+# Create a network with podman's DNS
+podman network create claude-net
+
 # Start the service Claude should reach, on a shared network
 podman run -d --name myservice --network claude-net some/image
 
-# Run Claude on the same network (creates claude-net if needed)
+# Run Claude on the same network
 claude-podman --network claude-net
 ```
 
