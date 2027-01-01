@@ -153,7 +153,7 @@ with_git_user() {
 	[ -z "$1" ] || HOME="$home" git config --file "$home/.gitconfig" user.name "$1"
 	[ -z "$2" ] || HOME="$home" git config --file "$home/.gitconfig" user.email "$2"
 	shift 2
-	env -u GIT_CONFIG_GLOBAL -u XDG_CONFIG_HOME HOME="$home" "$@"
+	env -u GIT_CONFIG_GLOBAL HOME="$home" "$@"
 }
 
 test_git_identity_order() {
@@ -271,6 +271,106 @@ test_apk_packages_repeatable() {
 }
 run_test "--apk-packages is repeatable" \
 	test_apk_packages_repeatable
+
+# 12. Profiles
+PROFILE_DIR="$STUB_DIR/config/claude-podman/profiles"
+mkdir -p "$PROFILE_DIR"
+export XDG_CONFIG_HOME="$STUB_DIR/config"
+
+test_profile_basic() {
+	cat >"$PROFILE_DIR/test-basic" <<-EOF
+	# A test profile
+	--network n
+	--apk-groups go
+	--git-identity
+	EOF
+	local output
+	rm -f "$PODMAN_CALLED"
+	output=$(with_git_user "Jane Doe" jane@example.com "$WRAPPER" --profile test-basic --dry-run) || return 1
+	[ ! -e "$PODMAN_CALLED" ] || return 1
+	echo "$output" | grep -qE '^podman run .* --network n ' &&
+		echo "$output" | grep -q 'apk.*add.*go'
+}
+run_test "--profile loads options from file" \
+	test_profile_basic
+
+test_profile_cli_overrides() {
+	cat >"$PROFILE_DIR/test-override" <<-EOF
+	--network from-profile
+	EOF
+	local output
+	output=$(dry_run --profile test-override --network from-cli --dry-run) || return 1
+	echo "$output" | grep -qE '^podman run .* --network from-cli ' &&
+		! echo "$output" | grep -q 'from-profile'
+}
+run_test "--profile options are overridden by command line" \
+	test_profile_cli_overrides
+
+test_profile_tilde() {
+	# ~/ at the start of a value expands to $HOME/
+	cat >"$PROFILE_DIR/test-tilde" <<-EOF
+	--chdir ~/some/dir
+	EOF
+	local output
+	output=$(dry_run --profile test-tilde --dry-run 2>&1) || true
+	# Even if the dir doesn't exist, the expansion should have happened
+	echo "$output" | grep -q "$HOME/some/dir" ||
+		# chdir may fail, but the error message should show the expanded path
+		echo "$output" 2>&1 | grep -q "$HOME/some/dir"
+}
+run_test "--profile expands ~/ in values" \
+	test_profile_tilde
+
+test_profile_invalid_name() {
+	! "$WRAPPER" --profile ../evil --dry-run >/dev/null 2>&1
+}
+run_test "--profile rejects path traversal" \
+	test_profile_invalid_name
+
+test_profile_dotname() {
+	! "$WRAPPER" --profile .hidden --dry-run >/dev/null 2>&1
+}
+run_test "--profile rejects names starting with ." \
+	test_profile_dotname
+
+test_profile_world_writable() {
+	cat >"$PROFILE_DIR/test-writable" <<-EOF
+	--network n
+	EOF
+	chmod 666 "$PROFILE_DIR/test-writable"
+	! "$WRAPPER" --profile test-writable --dry-run >/dev/null 2>&1
+}
+run_test "--profile rejects world-writable file" \
+	test_profile_world_writable
+
+test_profile_in_pwd() {
+	# Symlink from profiles dir into PWD
+	local target="$STUB_DIR/in-pwd-profile"
+	echo "--network n" >"$target"
+	ln -sf "$target" "$PROFILE_DIR/test-in-pwd"
+	# If the profile resolves inside the working directory it must be refused
+	# We simulate by making the target be inside STUB_DIR and running from STUB_DIR
+	! (cd "$STUB_DIR" && "$WRAPPER" --profile test-in-pwd --dry-run) >/dev/null 2>&1
+}
+run_test "--profile rejects file inside PWD" \
+	test_profile_in_pwd
+
+test_list_profiles() {
+	local output
+	output=$("$WRAPPER" --list-profiles) || return 1
+	echo "$output" | grep -q 'test-basic'
+}
+run_test "--list-profiles lists profiles" \
+	test_list_profiles
+
+# 13. --chdir
+test_chdir() {
+	local output
+	output=$(dry_run --chdir /tmp --dry-run) || return 1
+	echo "$output" | grep -qE '^podman run .* -v /tmp:/tmp -w /tmp '
+}
+run_test "--chdir changes the mounted directory" \
+	test_chdir
 
 # Summary
 echo ""

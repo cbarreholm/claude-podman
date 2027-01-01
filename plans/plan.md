@@ -27,7 +27,7 @@ Read `memory/learnings.md` before starting any task.
 | [x] 02 | `--git-identity` | [task-02-git-identity.md](../specs/task-02-git-identity.md) | REQ-02 |
 | [x] 03 | Embedded APK groups and `--apk-groups` | [task-03-apk-groups.md](../specs/task-03-apk-groups.md) | REQ-03 |
 | [ ] 04 | Local image cache and `--build-script` | [task-04-local-image-cache.md](../specs/task-04-local-image-cache.md) | REQ-04 |
-| [ ] 05 | `--profile` stored outside the sandbox | [task-05-profiles.md](../specs/task-05-profiles.md) | REQ-05 |
+| [x] 05 | `--profile` stored outside the sandbox | [task-05-profiles.md](../specs/task-05-profiles.md) | REQ-05 |
 | [ ] 06 | CI-built flavor images | [task-06-flavor-images.md](../specs/task-06-flavor-images.md) | REQ-06 |
 | [ ] 07 | Copy-only clipboard bridge | [task-07-clipboard-bridge.md](../specs/task-07-clipboard-bridge.md) | REQ-07 |
 

@@ -78,6 +78,47 @@ claude-podman --apk-packages git --git-identity
 `--git-identity-suffix TEXT` replaces the ` (Claude)` part; `""` leaves your name as
 it is. Nothing else in your git config is copied.
 
+Profiles
+----
+
+A profile saves a set of options so you don't repeat them. Profiles live in
+`~/.config/claude-podman/profiles/` (or `$XDG_CONFIG_HOME/claude-podman/profiles/`).
+
+```sh
+claude-podman --profile myproject
+```
+
+A profile is a plain text file, one option per line:
+
+```
+# ~/.config/claude-podman/profiles/myproject
+--chdir ~/source/myproject
+--apk-groups go,shell-lint
+--git-identity
+--network myproject-net
+--dns 1.1.1.1
+--podman-arg -v ~/source/myproject/.workdir:/home/claude/workdir
+```
+
+Blank lines and `#` comments are ignored. A leading `~/` in a value expands to
+`$HOME/`. Relative paths for `--init-script` resolve against the profile's
+directory.
+
+Command-line options come after profile options, so they can add to or override
+them. For example, `--profile myproject --network other-net` uses `other-net`.
+
+`--chdir DIR` changes to DIR before anything else, so it becomes the mounted
+working directory.
+
+Run `claude-podman --list-profiles` to see the available profiles.
+
+**Why profiles don't live in the project directory:** the container can write
+to the working directory, so a config file there would let one session give the
+next one more access. Profiles must live outside every path the container can
+write (`$PWD`, `~/.claude`, `~/.claude.json`). The wrapper refuses to load a
+profile that resolves inside any of them, and also refuses profiles that are
+not owned by you or are group/world-writable.
+
 To run another image, such as one you built on top of this one, name it with
 `--image`:
 

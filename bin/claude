@@ -18,6 +18,7 @@ PIDS_LIMIT=8192
 GIT_IDENTITY=""
 GIT_IDENTITY_SUFFIX=" (Claude)"
 DRY_RUN=""
+CHDIR=""
 
 # APKs grouped by purpose. Order matters for --list-apk-groups.
 APK_GROUP_NAMES=(shell-tools build python xml bats prose doc-reading pdf-export go ci-lint shell-lint tofu postgres dns github)
@@ -38,6 +39,120 @@ declare -A APK_GROUP=(
 	[dns]="bind-tools"
 	[github]="github-cli"
 )
+
+# --- Profile pre-pass ---
+# Extract --profile and --chdir from the command line before the main loop,
+# so profile options are prepended and the main loop sees one merged stream.
+PROFILE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-podman/profiles"
+
+_pre_args=()
+_profile_name=""
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	--profile)
+		_profile_name="$2"
+		shift 2
+		;;
+	--chdir)
+		CHDIR="$2"
+		shift 2
+		;;
+	--list-profiles)
+		if [ -d "$PROFILE_DIR" ]; then
+			for _f in "$PROFILE_DIR"/*; do
+				[ -f "$_f" ] && basename "$_f"
+			done
+		fi
+		exit 0
+		;;
+	*)
+		_pre_args+=("$1")
+		shift
+		;;
+	esac
+done
+set -- "${_pre_args[@]}"
+
+if [ -n "$_profile_name" ]; then
+	# Validate name: only safe characters, no path traversal
+	if ! [[ "$_profile_name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$_profile_name" == .* ]]; then
+		echo "--profile: invalid name '$_profile_name' (use letters, digits, dots, hyphens, underscores; must not start with .)" >&2
+		exit 1
+	fi
+
+	_profile_file="$PROFILE_DIR/$_profile_name"
+	if [ ! -f "$_profile_file" ]; then
+		echo "--profile: '$_profile_name' not found at $_profile_file" >&2
+		exit 1
+	fi
+
+	# Security: refuse if the profile is writable by group/others or not
+	# owned by the current user
+	_profile_real="$(realpath "$_profile_file")"
+	_profile_owner="$(stat -c %u "$_profile_real" 2>/dev/null || stat -f %u "$_profile_real" 2>/dev/null)"
+	if [ "$_profile_owner" != "$(id -u)" ]; then
+		echo "--profile: '$_profile_name' is not owned by you" >&2
+		exit 1
+	fi
+	_profile_perms="$(stat -c %a "$_profile_real" 2>/dev/null || stat -f %Lp "$_profile_real" 2>/dev/null)"
+	if [[ "$_profile_perms" =~ [2367][2367]$ ]] || [[ "${_profile_perms: -1}" =~ [2367] ]]; then
+		echo "--profile: '$_profile_name' is group- or world-writable" >&2
+		exit 1
+	fi
+
+	# Determine directories the container can write, to refuse profiles that
+	# live inside them
+	_work_dir="${CHDIR:-$PWD}"
+	_work_real="$(realpath "$_work_dir" 2>/dev/null || echo "$_work_dir")"
+	_claude_dir="$(realpath "$HOME/.claude" 2>/dev/null || echo "$HOME/.claude")"
+	_claude_json="$(realpath "$HOME/.claude.json" 2>/dev/null || echo "$HOME/.claude.json")"
+	for _danger in "$_work_real" "$_claude_dir" "$_claude_json"; do
+		case "$_profile_real" in
+		"$_danger"|"$_danger"/*)
+			echo "--profile: '$_profile_name' is inside a container-writable path ($_danger)" >&2
+			exit 1
+			;;
+		esac
+	done
+
+	# Parse profile into args: one option per line, value is rest of line
+	_profile_args=()
+	while IFS= read -r _line || [ -n "$_line" ]; do
+		# Skip blanks and comments
+		[[ -z "$_line" || "$_line" == \#* ]] && continue
+		# Split on first space: option and optional value
+		_opt="${_line%% *}"
+		if [[ "$_line" == *" "* ]]; then
+			_val="${_line#* }"
+			# Expand leading ~/
+			[[ "$_val" == "~/"* ]] && _val="$HOME/${_val#\~/}"
+			# Resolve relative paths for script options against profile dir
+			case "$_opt" in
+			--init-script|--build-script)
+				if [[ "$_val" != /* ]]; then
+					_val="$(dirname "$_profile_real")/$_val"
+				fi
+				# Security: refuse scripts inside writable paths
+				_val_real="$(realpath "$_val" 2>/dev/null || echo "$_val")"
+				for _danger in "$_work_real" "$_claude_dir" "$_claude_json"; do
+					case "$_val_real" in
+					"$_danger"|"$_danger"/*)
+						echo "--profile: script '$_val' resolves inside a container-writable path ($_danger)" >&2
+						exit 1
+						;;
+					esac
+				done
+				;;
+			esac
+			_profile_args+=("$_opt" "$_val")
+		else
+			_profile_args+=("$_opt")
+		fi
+	done <"$_profile_file"
+
+	# Profile options first, then command-line options override
+	set -- "${_profile_args[@]}" "$@"
+fi
 
 # Run podman, or with --dry-run print the command it would have run.
 pm() {
@@ -89,6 +204,9 @@ while [[ $# -gt 0 ]]; do
 			  --pids-limit N       Max processes in the container (default 8192,
 			                       -1 for no limit)
 			  --podman-arg ARG     Pass additional argument to podman
+			  --profile NAME       Load options from a named profile
+			  --list-profiles      Print available profile names and exit
+			  --chdir DIR          Change to DIR before starting (becomes the mounted PWD)
 			  --dry-run            Print the podman commands instead of running them
 			  --version            Show the Claude Code version in the image
 			  --help               Display this help message
@@ -158,6 +276,10 @@ while [[ $# -gt 0 ]]; do
 		PODMAN_ARGS="$PODMAN_ARGS $2"
 		shift 2
 		;;
+	--chdir)
+		CHDIR="$2"
+		shift 2
+		;;
 	--dry-run)
 		DRY_RUN=1
 		shift
@@ -202,6 +324,12 @@ if [ -n "$GIT_IDENTITY" ]; then
 	GIT_IDENTITY_NAME="$(git config --global user.name)$GIT_IDENTITY_SUFFIX"
 	GIT_IDENTITY_EMAIL="$(git config --global user.email)"
 	export GIT_IDENTITY_NAME GIT_IDENTITY_EMAIL
+fi
+
+# Change to the requested directory before anything that uses $PWD
+if [ -n "$CHDIR" ]; then
+	[[ "$CHDIR" == "~/"* ]] && CHDIR="$HOME/${CHDIR#\~/}"
+	cd "$CHDIR" || exit 1
 fi
 
 # Podman snapshots the host's resolvers into the container at startup and never

@@ -1,0 +1,32 @@
+# Example profile for claude-podman
+# Copy to ~/.config/claude-podman/profiles/<name> and edit.
+#
+# Each line is one option, exactly as on the command line.
+# Blank lines and # comments are ignored.
+# A leading ~/ expands to $HOME/.
+# Relative paths for --init-script resolve against this file's directory.
+# Command-line options come after these, so they can override.
+
+# Change to the project directory
+#--chdir ~/source/myproject
+
+# Install toolchains by group (see --list-apk-groups)
+#--apk-groups go,shell-lint
+
+# Or individual packages
+#--apk-packages kubectl
+
+# Commit as your host git user, marked with " (Claude)"
+#--git-identity
+
+# Join a dedicated network
+#--network myproject-net
+
+# Pin DNS servers (survives wifi switch)
+#--dns 1.1.1.1,1.0.0.1
+
+# Mount a persistent scratch directory
+#--podman-arg -v ~/source/myproject/.workdir:/home/claude/workdir
+
+# Run a setup script at container start
+#--init-script setup.sh
